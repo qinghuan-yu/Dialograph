@@ -66,7 +66,7 @@ def source_facts(claims, evidence_index):
     return sorted(rows, key=lambda row: (row['position'], row['evidence_id']))
 
 
-def check_quoted_prose(claim, evidence_index):
+def check_quoted_prose(claim, evidence_index, *, aliases=None):
     """引号专用于逐字原话，概念与改写用普通叙述表达。"""
     quotes = [row['quote'] for row in source_facts([claim], evidence_index)]
     texts = [(field, claim[field]) for field in ('text', 'context_review', 'uncertainty')]
@@ -76,8 +76,18 @@ def check_quoted_prose(claim, evidence_index):
     for field, text in texts:
         for match in re.finditer(r'“([^”]+)”|「([^」]+)」|"([^"]+)"', text):
             quoted = next(value for value in match.groups() if value is not None)
-            if not any(quoted in original for original in quotes):
-                errors.append(f'{field}引语“{quoted}”不在本条引用中。补充该原话自身引用；概念或改写请用普通叙述，仍须核验含义。')
+            if any(quoted in original for original in quotes):
+                continue
+            hint = ''
+            if aliases:
+                # 只建议本轮入选的可引用文本，不替模型选出处或判断证据角色。
+                matches = [alias for alias, mid in aliases.items()
+                           if mid in evidence_index and quoted in evidence_index[mid]['evidence']]
+                if matches:
+                    hint = f'本轮有{len(matches)}处逐字候选（最多列5处）：' + '、'.join(matches[:5]) + '。'
+                else:
+                    hint = '本轮可引用文本中无逐字候选。'
+            errors.append(f'{field}引语“{quoted}”不在本条引用中。{hint}补充该原话自身引用；概念或改写请用普通叙述，仍须核验含义。')
     if errors:
         raise ValueError('\n'.join(dict.fromkeys(errors)))
 

@@ -100,7 +100,7 @@ def build_review_prompt(compiled, prepared, evidence_index):
         draft = {key: claim[key] for key in ('claim_id', 'text', 'kind', 'subject', 'scope', 'confidence',
                                             'supporting_evidence', 'counter_evidence', 'limiting_evidence',
                                             'counter_review', 'context_review', 'uncertainty')}
-        draft.update({key: claim[key] for key in ('actions', 'time_intervals') if key in claim})
+        draft.update({key: claim[key] for key in ('actions', 'time_intervals', 'media_evidence') if key in claim})
         drafts.append(draft | {'review_id': f'R_{number}', 'citations': citations})
     facts = json.dumps({'source_facts': compiled.get('source_facts', [])}, ensure_ascii=False)
     return ('程序生成的全局统计\n' + statistics + '\n\n全量覆盖说明\n' + coverage

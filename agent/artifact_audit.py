@@ -181,7 +181,7 @@ def audit_artifacts(artifacts: dict, require_persona: bool = False, *, require_c
             if require_claims or metadata.get('claim_schema_version') == CLAIM_VERSION or (claim_path and Path(claim_path).exists()):
                 count = audit_claim_report(Path(artifacts[kind + '_claims_file']),
                     Path(artifacts[kind + '_file']), read_json(Path(artifacts['evidence_ledger_file'])),
-                    artifacts['name'], Path(artifacts[kind + '_input_file']), kind)
+                    artifacts['name'], Path(artifacts[kind + '_input_file']), kind, on_warning=result.add_warning)
                 result.stats[kind + '_claims'] = count
             else:
                 result.add_warning(f'{kind} 为旧报告，尚未进行结论账本校验。')

@@ -103,7 +103,9 @@ def run_job(workspace: Path, job_dir: Path, options: dict, emit) -> dict:
         complete_message = '预处理完成。' if options['mode'] == 'preprocess' else '分析完成，结果已通过完整性检查。'
         if options['mode'] == 'full' and review_mode == 'human':
             complete_message = '两份报告已生成，出处与结构检查通过，内容待人工确认。请点击引用回查原文。'
-        if warnings:
+        if any('部分结论未收录' in message for message in warnings):
+            complete_message += ' 部分结论未收录，请查看报告开头和运行日志。'
+        elif warnings:
             complete_message += f' 有 {len(warnings)} 项证据覆盖提示，请查看运行日志。'
         emit({'type': 'progress', 'stage': 'complete', 'message': complete_message})
         return result

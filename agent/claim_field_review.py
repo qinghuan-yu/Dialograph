@@ -1,5 +1,6 @@
 """逐字段核查内容、引用、动作和反证，由程序汇总复核结果。"""
 import json
+import re
 from collections import Counter
 from copy import deepcopy
 from urllib.parse import urlsplit
@@ -8,6 +9,7 @@ from report_context import _window
 from evidence_grounding import digest
 from llm_usage import usage_operation
 from privacy_redaction import current_redactor
+from claim_media import MEDIA_MARKER, MEDIA_TYPES, media_records
 from claim_review_basis import (BASIS_VERSION, BASIS_INSTRUCTIONS, check_field_basis,
                                 citation_catalog, map_basis_ids, basis_source_ids)
 
@@ -30,7 +32,7 @@ action_checks逐项检查这些逐字指代在原话中是否承担相应角色�
 counter_checks逐条判断counter_evidence是否真的给出相反事实。未证明、未知结果、其他维度或动机解释不能推翻发生过的事实。limiting_evidence核查范围与理由即可，无需列入counter_checks。
 counter_checks只覆盖草稿counter_evidence已有编号，不是收集新反证的列表。草稿counter_evidence为空时必须返回counter_checks=[]；新发现的相反事实写入对应field_checks并将其内容检查设为false。不得添加占位字段或额外动作检查。
 每个字段恰好一项field_checks，每个动作恰好一项action_checks，每项实际反证恰好一项counter_checks。以逐分句核查后的综合值填写字段布尔值，reason指出具体出处、遗漏或新增含义，控制在120字以内。
-只返回一个JSON对象，严格使用以下结构，空列表也保留。
+只返回一个JSON对象，严格使用以下结构，三个数组都在同一对外层花括号内。空列表也保留。仅field_checks有basis，action_checks和counter_checks禁止添加basis或其他字段。
 {"field_checks":[{"field":"字段名","content_supported":true,"citations_complete":true,"certainty_preserved":true,"outcome_context_complete":true,"reason":"依据或具体问题","basis":[{"statement":"该字段中的原样子串","sources":[{"id":"P_原文序号或Q_登记号","quote":"逐字原文","usage":"assertion"}]}]}],"action_checks":[{"action_index":1,"actor_supported":true,"target_supported":true,"state_supported":true,"reason":"依据"}],"counter_checks":[{"evidence_id":"登记引用编号","directly_contradicts":true,"reason":"相反事实"}]}
 不输出总pass或revise，程序根据全部检查值计算。
 核验口径示例使用独立合成材料，按当前真实原文另行判断。
@@ -46,8 +48,9 @@ outcome_context_complete独立检查会改变当前判断的已知后续。逐�
 
 
 def review_json_mode(config):
-    return (urlsplit(config.api_base).hostname == 'token-plan-cn.xiaomimimo.com'
-            and config.model == 'mimo-v2.6-pro')
+    host = urlsplit(config.api_base).hostname
+    return ((host == 'token-plan-cn.xiaomimimo.com' and config.model == 'mimo-v2.6-pro')
+            or (host == 'api.deepseek.com' and config.model in {'deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-pro'}))
 
 
 def statement_fields(claim):
@@ -105,6 +108,8 @@ def build_field_review_input(claim, prepared, ledger):
     data = {key: claim[key] for key in ('kind', 'scope', 'subject', 'confidence', 'counter_review')}
     data['statement_fields'] = statement_fields(claim)
     data['registered_citations'] = citations
+    if MEDIA_MARKER in prepared.prompt and prepared.retrieval is not None:
+        data['registered_media'] = media_records(claim, messages_by_id, aliases=True)
     data['supporting_evidence'] = [aliases[eid] for eid in claim['supporting_evidence']]
     for key in ('counter_evidence', 'limiting_evidence'):
         data[key] = [dict(row, evidence_id=aliases[row['evidence_id']]) for row in claim[key]]
@@ -126,13 +131,14 @@ def build_field_review_input(claim, prepared, ledger):
     focused_material = {}
     if prepared.retrieval is not None:
         positions = {row['source']['position'] for row in citations}
-        sessions = prepared.retrieval['selected_sessions']
-        focused = [pair for pair in sessions if any(pair[0] <= position <= pair[1] for position in positions)]
-        if not positions:
-            focused = sessions
-        numbers = {number for number, message in enumerate(ledger['source_messages'])
-                   if any(start <= message['position'] <= end for start, end in focused)}
+        positions.update(row['position'] for row in data.get('registered_media', []))
+        selected_ranges = prepared.retrieval.get('selected_ranges', prepared.retrieval['selected_sessions'])
+        focused = [pair for pair in selected_ranges
+                   if not positions or any(pair[0] <= position <= pair[1] for position in positions)]
         visible = set(prepared.retrieval['source_positions'])
+        numbers = {number for number, message in enumerate(ledger['source_messages'])
+                   if message['position'] in visible
+                   and any(start <= message['position'] <= end for start, end in focused)}
         other_numbers = {number for number, message in enumerate(ledger['source_messages'])
                          if message['position'] in visible and number not in numbers}
         # 原文次序不随当前结论变化，提供可复用的完整前缀；定位信息放在其后。
@@ -152,13 +158,32 @@ def build_field_review_input(claim, prepared, ledger):
         row['position'] for row in focused_material['repetition_context']['messages']}
     visible_messages = [message for message in ledger['source_messages'] if message['position'] in visible]
     basis_ids = {f'P_{message["position"]}': message['message_id'] for message in visible_messages}
-    # 可见附件标签也能辨认话题；它们不进入可引用证据索引。
+    # 背景标签可见，只有原选材中展示的媒体消息可补登记类型和发送方。
     data['_basis_sources'] = {f'P_{message["position"]}': {
         'quote': message['content'], 'message_id': message['message_id']} for message in visible_messages}
+    if 'registered_media' in data:
+        data['_visible_media'] = {f'P_{m["position"]}' for m in visible_messages
+                                  if m['type'] in MEDIA_TYPES and m['position'] in prepared.source_positions}
     data['_basis_sources'].update(citation_catalog(citations))
     basis_ids.update({alias: eid for eid, alias in aliases.items()})
     data['_basis_ids'] = basis_ids
     return prompt, data, aliases
+
+
+def _decode_checks(response):
+    """兼容模型在 field_checks 后提前闭合对象、随后仍给出两个空检查数组的情况。"""
+    try:
+        return json.loads(response)
+    except json.JSONDecodeError as exc:
+        if exc.msg != 'Extra data' or not re.fullmatch(
+                r',\s*"action_checks"\s*:\s*\[\s*\]\s*,\s*"counter_checks"\s*:\s*\[\s*\]\s*}\s*',
+                response[exc.pos:]):
+            raise
+        prefix = response[:exc.pos].rstrip()
+        first = json.loads(prefix)
+        if not isinstance(first, dict) or set(first) != {'field_checks'}:
+            raise
+        return json.loads(prefix[:-1] + response[exc.pos:])
 
 
 def parse_field_checks(response, data, *, schema_version=FIELD_REVIEW_VERSION):
@@ -168,7 +193,7 @@ def parse_field_checks(response, data, *, schema_version=FIELD_REVIEW_VERSION):
     if schema_version != LEGACY_FIELD_REVIEW_VERSION:
         field_flags += ('certainty_preserved', 'outcome_context_complete')
     try:
-        payload = json.loads(response)
+        payload = _decode_checks(response)
     except (ValueError, TypeError) as exc:
         raise RuntimeError('逐字段复核必须返回单个JSON对象。') from exc
     if not isinstance(payload, dict) or set(payload) != {'field_checks', 'action_checks', 'counter_checks'}:
@@ -210,6 +235,14 @@ def parse_field_checks(response, data, *, schema_version=FIELD_REVIEW_VERSION):
     return {'verdict': 'revise' if failures else 'pass', 'failures': failures, 'checks': payload}
 
 
+class FieldReviewProtocolError(RuntimeError):
+    """仅表示收到响应并纠正后仍无法解析，不含请求、写盘或缓存故障。"""
+
+    def __init__(self, message, claim_numbers=()):
+        super().__init__(message)
+        self.claim_numbers = set(claim_numbers)
+
+
 def _request_checks(prompt, data, request, directory):
     original_prompt = prompt
     for attempt in range(2):
@@ -223,15 +256,15 @@ def _request_checks(prompt, data, request, directory):
         except RuntimeError as exc:
             (directory / f'{prefix}errors.txt').write_text(str(exc), encoding='utf-8')
             if attempt:
-                raise
+                raise FieldReviewProtocolError(str(exc)) from exc
             prompt = (original_prompt + '\n\n上次响应为待纠正数据\n' + response
                       + '\n\n协议错误\n' + str(exc)
                       + '\n返回完整逐字段检查JSON。保留内容上的修改意见，禁止机械填true。')
 
 
-def review_claim_fields(compiled, prepared, ledger, request, directory, *, cache):
+def review_claim_fields(compiled, prepared, ledger, request, directory, *, cache, collect_protocol_errors=False):
     from claim_semantic_review import SemanticReviewError
-    reviews, failures = [], {}
+    reviews, failures, malformed = [], {}, {}
     for number, claim in enumerate(compiled['claims'], 1):
         prompt, data, aliases = build_field_review_input(claim, prepared, ledger)
         identity = digest([FIELD_REVIEW_INSTRUCTIONS, prompt])
@@ -246,7 +279,15 @@ def review_claim_fields(compiled, prepared, ledger, request, directory, *, cache
             (folder / 'cache_origin.json').write_text(json.dumps(
                 {'material_sha256': identity, 'directory': saved['directory']}, ensure_ascii=False), encoding='utf-8')
         else:
-            result = _request_checks(prompt, data, request, folder)
+            if request is None:
+                raise RuntimeError('保留条目的逐字段复核记录缺失或材料变化，无法复用。')
+            try:
+                result = _request_checks(prompt, data, request, folder)
+            except FieldReviewProtocolError as exc:
+                if not collect_protocol_errors:
+                    raise
+                malformed[number] = str(exc)
+                continue
             cache[identity] = {'checks': deepcopy(result['checks']), 'directory': str(folder)}
         checks = deepcopy(result['checks'])
         map_basis_ids(checks, data['_basis_ids'])
@@ -264,6 +305,9 @@ def review_claim_fields(compiled, prepared, ledger, request, directory, *, cache
                 failed_checks = [key for key, value in row.items() if value is False]
                 details.append(' '.join(location) + ' [' + ', '.join(failed_checks) + '] ' + row['reason'])
             failures[number] = '\n'.join(details)
+    if malformed:
+        description = '\n'.join(f'第 {number} 条结论 {reason}' for number, reason in malformed.items())
+        raise FieldReviewProtocolError(description, malformed)
     if failures:
         description = '\n'.join(f'第 {number} 条结论 ' + reason for number, reason in failures.items())
         raise SemanticReviewError('逐字段独立复核要求修改\n' + description, failures)
@@ -289,6 +333,7 @@ def audit_field_review(compiled, record, *, schema_version=FIELD_REVIEW_VERSION,
         raise ValueError('逐字段复核记录缺项、重复或包含未知结论。')
     raw_sources = {message['message_id']: {'quote': message['content'], 'message_id': message['message_id']}
                    for message in source_messages}
+    messages_by_id = {message['message_id']: message for message in source_messages}
     for row in rows:
         claim = expected[row['claim_id']]
         identity = row['material_sha256']
@@ -304,6 +349,8 @@ def audit_field_review(compiled, record, *, schema_version=FIELD_REVIEW_VERSION,
                    + [item['evidence_id'] for item in claim['limiting_evidence']])
             data['registered_citations'] = [{'id': eid, 'quote': evidence_index[eid]['evidence'],
                 'source': evidence_index[eid]['grounding']['source_refs'][0]} for eid in ids]
+            if claim.get('media_evidence'):
+                data['registered_media'] = media_records(claim, messages_by_id)
             data['_basis_sources'] = citation_catalog(data['registered_citations'])
             for eid in basis_source_ids(checks):
                 if eid in raw_sources:

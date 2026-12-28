@@ -30,6 +30,7 @@ def run_identity(artifacts, skill_prompt, config, *, report_system_prompt=None):
     hasher.update((Path(__file__).parent / 'claim_retrieval.py').read_bytes())
     hasher.update((Path(__file__).parent / 'claim_ledger.py').read_bytes())
     hasher.update((Path(__file__).parent / 'claim_compiler.py').read_bytes())
+    hasher.update((Path(__file__).parent / 'claim_media.py').read_bytes())
     hasher.update((Path(__file__).parent / 'claim_repair.py').read_bytes())
     hasher.update((Path(__file__).parent / 'claim_review_basis.py').read_bytes())
     hasher.update((Path(__file__).parent / 'claim_human_review.py').read_bytes())

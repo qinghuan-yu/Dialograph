@@ -33,6 +33,38 @@ def passing_checks(data):
 
 
 class ClaimFieldReviewTests(unittest.TestCase):
+    def test_single_early_closing_brace_keeps_every_verdict_and_required_check(self):
+        from claim_field_review import parse_field_checks
+        data = {**review_data(), 'actions': [], 'counter_evidence': []}
+        checks = passing_checks(data)
+        checks['field_checks'][0].update(citations_complete=False, reason='仍缺少依据。')
+        partial = json.dumps({'field_checks': checks['field_checks']})
+        early_close = partial + ', "action_checks": [], "counter_checks": []}'
+        result = parse_field_checks(early_close, data)
+        self.assertEqual(result['checks'], checks)
+        self.assertEqual(result['verdict'], 'revise')
+        with self.assertRaisesRegex(RuntimeError, '覆盖无效'):
+            parse_field_checks(early_close, review_data())
+        for malformed in (partial + '{}', early_close + '附言', early_close + '{}',
+                          partial + ', "action_checks": []}', partial + ', "other": []}'):
+            with self.subTest(malformed=malformed), self.assertRaises(RuntimeError):
+                parse_field_checks(malformed, data)
+
+    def test_review_json_mode_uses_only_supported_hosts_and_models(self):
+        from types import SimpleNamespace
+        from claim_field_review import review_json_mode
+        for host, model, expected in [
+            ('api.deepseek.com', 'deepseek-flash', True),
+            ('api.deepseek.com', 'deepseek-v4-flash', True),
+            ('api.deepseek.com', 'deepseek-v4-pro', True),
+            ('token-plan-cn.xiaomimimo.com', 'mimo-v2.6-pro', True),
+            ('example.invalid', 'deepseek-flash', False),
+            ('api.deepseek.com', 'unknown', False),
+        ]:
+            with self.subTest(host=host, model=model):
+                config = SimpleNamespace(api_base='https://' + host + '/v1', model=model)
+                self.assertEqual(review_json_mode(config), expected)
+
     def test_different_claims_share_the_complete_selected_source_prefix(self):
         from os.path import commonprefix
         from claim_field_review import build_field_review_input

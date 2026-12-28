@@ -370,7 +370,17 @@ def make_handler(service, port):
 
         def do_POST(self):
             if not self.authorized():
-                return self.send(403, {'error': '请求来源无效，请刷新页面。'})
+                self.send(403, {'error': '请求来源无效，请刷新页面。'})
+                # Windows 关闭仍有待读正文的连接时可能重置已发送的 403。只丢弃小请求，不解析或执行。
+                self.close_connection = True
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if 0 < length <= 65536:
+                        self.connection.settimeout(0.25)
+                        self.rfile.read1(length)
+                except (ValueError, OSError):
+                    pass
+                return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 0 < length <= MAX_UPLOAD:

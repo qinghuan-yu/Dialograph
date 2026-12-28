@@ -47,6 +47,19 @@ class WebHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/.env')[0], 404)
         self.assertEqual(self.request('GET', '/talks/private.json')[0], 404)
 
+    def test_rejected_post_does_not_parse_or_wait_for_missing_body(self):
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=2)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/api/jobs', headers={'Content-Length': '256'})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 403)
+        self.assertIn('请求来源无效', json.loads(response.read())['error'])
+        for _ in range(12):
+            status, body = self.request('POST', '/api/jobs', b'{' * 8192)
+            self.assertEqual(status, 403)
+            self.assertIn('请求来源无效', json.loads(body)['error'])
+        self.assertFalse(self.service.jobs)
+
     def test_frontend_modules_are_served_in_declared_order(self):
         frontend = self.root / 'frontend'
         frontend.mkdir()

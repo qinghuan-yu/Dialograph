@@ -1,6 +1,8 @@
 """结论输入协议、来源校验与确定性编译；不发起模型请求。"""
 from __future__ import annotations
 
+from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -9,6 +11,7 @@ import re
 
 from evidence_grounding import match_quote, digest, message_identity, TEXT_TYPES
 from privacy_redaction import current_redactor
+from claim_media import MEDIA_RULE, media_catalog, normalize_media
 from claim_facts import (FACTS_MARKER, QUOTE_MARKER, normalize_fact_fields, check_time_prose,
                          check_quoted_prose, source_facts, validate_fact_fields)
 
@@ -26,6 +29,14 @@ SCOPES = {'local': '局部', 'repeated': '重复出现', 'long_term': '长期'}
 CONFIDENCES = {'high': '高', 'medium': '中', 'low': '低'}
 
 
+class ClaimValidationError(ValueError):
+    """只有能明确归属到某条草稿的错误才允许隔离，输入或账本异常仍须中止。"""
+
+    def __init__(self, failures):
+        super().__init__('\n'.join(f'第 {n} 条结论：{reason}' for n, reason in failures.items()))
+        self.claim_numbers = set(failures)
+
+
 @dataclass
 class ReportInput:
     prompt: str
@@ -38,15 +49,16 @@ class ReportInput:
 def claim_contract(report_kind, *, raw_sources=False):
     headings = '；'.join(f'{n}. {title}' for n, title in enumerate(SECTIONS[report_kind], 1))
     reference = 'P_原文序号' if raw_sources else '完整E编号'
-    source_rule = ('支持、反证和情境限制使用本次完整会话原文行的P_序号，逐字对应其自身消息，不能重复或重叠。'
+    source_rule = ('三类引用只用本轮原文行的P_序号，逐字对应自身消息。'
                    '每个被陈述的具体动作须有对应引用，邻文只用于解释指代。') if raw_sources else (
-                   '支持、反证和情境限制只引用本次入选的已绑定完整 E 编号，或完整窗口目录中明确列出的 M 原文消息编号，'
-                   '不能重复或重叠。M 编号仅说明逐字出处，须按具体命题判断其角色。')
+                   '三类引用只用入选且已绑定的完整E编号或完整窗口目录中的M编号。M编号仅说明逐字出处。')
     example = {'claims': [dict(section=1, text='仅描述相关场景中的判断', kind='inference',
         subject='interaction', scope='local', confidence='low', supporting_evidence=[reference],
         counter_evidence=[], limiting_evidence=[], counter_review='not_found_in_selected',
         context_review='说明连续原文如何支持解释、反证是否相关。', uncertainty='还缺少哪些信息。',
         actions=[], time_links=[])]}
+    if raw_sources:
+        example['claims'][0]['media_evidence'] = []
     return f'''\n## 结论输出协议
 仅输出JSON对象，校验后生成报告。条数由独立证据决定，通常6—10条，素材少时可更少。合并重复判断，省略无据维度。
 每条 text 不超过80个汉字，context_review 不超过60个汉字，uncertainty 不超过40个汉字，以免输出截断。
@@ -57,16 +69,17 @@ scope为local/repeated/long_term。仅统计supporting_evidence。repeated须至
 confidence为high/medium/low。uncertain 的 scope 固定为 local，confidence 固定为 low，写明uncertainty。
 除 uncertain 外均须有 supporting_evidence。{source_rule}
 supporting_evidence 为编号数组。counter_evidence 为对象数组，每项为{{"evidence_id":"{reference}","target":"当前text中被削弱的原样片段","reason":"这条原文如何直接削弱该片段"}}。
-limiting_evidence 为对象数组，每项为{{"evidence_id":"{reference}","reason":"仅限制什么场景或适用范围"}}。限制与反证分别记录，无关材料不引用；三类引用不得重复或重叠。
-证据角色以最终text为准。若text同时描述接受和拒绝，接受与拒绝的原话都支持该判断。已经写入判断的例外须按支持处理，只有与判断中仍然保留的具体断言相反的事实才进入counter_evidence。
+limiting_evidence 只列独立限制引文，格式为[{{"evidence_id":"{reference}","reason":"适用条件"}}]，没有则填[]。
+同一条结论中每个编号只用一次。支持原话自带的条件写入context_review，编号只放supporting_evidence。已写入text的例外也算支持，如判断包含接受和拒绝，两者均为支持。
 inference/hypothesis 及 repeated/long_term 的全部引用必须在“核验引文”对应的连续原文内；未回填的解释写成 uncertain，不能把未展示材料当作不存在。
 counter_review 为 found（有反证编号）、not_found_in_selected（仅本次入选材料未找到相关反证）或 not_assessed（尚未判断）；非存疑结论不能为 not_assessed。
 context_review 必须说明上下文和支持/反证的相关性；不要照搬抽取标签。uncertainty 写局限、替代解释或待验证信息。
 所有叙述断言均须由本条引用支持。
 图片、文件、通话等占位记录只证明该类消息出现；附件内容未解析时，注册成功、截图内容和通话结果均保留未知。
+{MEDIA_RULE if raw_sources else '不陈述仅靠媒体占位才能判断的事实。'}
 用户的期待、投射或特殊关系解读须有用户自己的明确表达。仅有对方的关心、邀约或亲昵称呼时，聚焦这些实际互动及适用范围。
 讨论第三人的关系时保留内层话题对象。kind=uncertain 的文字同样须忠于来源，标签不能替代对归属疑点的说明。
-反证须直接削弱target。取消活动不自动反驳关心，文字简短不自动反驳情绪支持。情境限制放limiting_evidence，无反证时counter_evidence为空、counter_review为not_found_in_selected。
+反证须直接削弱target。取消活动不自动反驳关心，文字简短不自动反驳情绪支持。未发现反证时counter_evidence=[]、counter_review为not_found_in_selected。
 fact 只记录直接可观察的言语或行为；关系定位、动机、能力和稳定倾向均不能标为 fact 绕过语境或范围要求。local 的文字也必须限定到实际事件，不能用局部标签承载总体判断。
 对方的直接人物结论 subject=peer，支持中必须包含对方发送的已核验引文。转发/引用内容不自动代表发送者立场。
 所有判断写在claims内。text、context_review、uncertainty、reason和target用纯文本，禁止P/E/M/C编号、HTML或换行。编号只放证据数组和evidence_id字段，text不含Markdown。JSON无需完成标记。
@@ -163,6 +176,8 @@ def _validate_claim_shape(claim, report_kind, *, facts_enabled):
                 'counter_evidence', 'limiting_evidence', 'counter_review', 'context_review', 'uncertainty'}
     if facts_enabled:
         required.update(('actions', 'time_links'))
+        if isinstance(claim, dict) and 'media_evidence' in claim:
+            required.add('media_evidence')
     if not isinstance(claim, dict):
         raise ValueError('结论字段不完整或包含未知字段。')
     if set(claim) != required:
@@ -269,7 +284,7 @@ def _validate_claim(claim, ledger, prepared, report_kind, index, messages, *, fa
             fact_errors.extend(str(exc).splitlines())
         if QUOTE_MARKER in prepared.prompt:
             try:
-                check_quoted_prose(claim, index)
+                check_quoted_prose(claim, index, aliases=(prepared.retrieval or {}).get('source_aliases'))
             except ValueError as exc:
                 fact_errors.extend(str(exc).splitlines())
         if fact_errors:
@@ -306,23 +321,60 @@ def _reference_map(prepared, index, messages):
     return references
 
 
+def _resolve_draft_limits(claim, references, selected):
+    """仅处理草稿中一对一的支持与限制重叠。保留限制理由，绝不扩大支持范围。"""
+    support = claim.get('supporting_evidence')
+    limits = claim.get('limiting_evidence')
+    counters = claim.get('counter_evidence')
+    if (not isinstance(support, list) or not all(isinstance(eid, str) for eid in support)
+            or not isinstance(limits, list) or not limits or not isinstance(counters, list)):
+        return
+    if any(not isinstance(row, dict) or not isinstance(row.get('evidence_id'), str)
+           for row in limits + counters):
+        return
+
+    def canonical(eid):
+        return references.get(eid, eid)
+
+    counts = Counter(map(canonical, support))
+    limited = Counter(canonical(row['evidence_id']) for row in limits)
+    opposed = {canonical(row['evidence_id']) for row in counters}
+    overlap = {eid for eid in limited if limited[eid] == counts[eid] == 1
+               and eid in selected and eid not in opposed}
+    if overlap:
+        claim['supporting_evidence'] = [eid for eid in support if canonical(eid) not in overlap]
+
+
 def compile_claims(response, ledger, prepared, report_kind, *, schema_version=VERSION):
+    """严格编译外部响应和存量账本，审计时不修正任何证据角色。"""
+    payload = _parse_response(response, report_kind)
+    return _compile_payload(payload, ledger, prepared, report_kind, schema_version=schema_version)
+
+
+def _compile_payload(payload, ledger, prepared, report_kind, *, schema_version=VERSION, draft=False):
     if schema_version not in (VERSION, LEGACY_VERSION):
         raise ValueError('结论账本版本无效。')
     facts_enabled = schema_version == VERSION
     if not facts_enabled and FACTS_MARKER in prepared.prompt:
         raise ValueError('实际输入使用新版事实协议，不能降级账本版本。')
-    payload = _parse_response(response, report_kind)
     if (not isinstance(payload, dict) or set(payload) != {'claims'}
             or not isinstance(payload['claims'], list) or not payload['claims']):
         raise ValueError('结论账本须包含非空的结论数组。')
     index = _evidence_index(ledger)
     messages = {message['message_id']: message for message in ledger['source_messages']}
     references = _reference_map(prepared, index, messages)
-    claims, seen, errors = [], set(), []
+    media = media_catalog(prepared, messages) if facts_enabled else {}
+    claims, seen, errors = [], set(), {}
     for number, claim in enumerate(payload['claims'], 1):
         try:
             if isinstance(claim, dict):
+                media_ids = normalize_media(claim, media, messages, prepared.prompt, draft=draft)
+                if draft:
+                    # 纠错和语义修订沿用去重后的短编号，稳定编号只写入编译副本。
+                    _resolve_draft_limits(claim, references, prepared.evidence_ids)
+                    claim = deepcopy(claim)
+                if 'media_evidence' in claim:
+                    claim['media_evidence'] = media_ids
                 for field in ('supporting_evidence', 'counter_evidence', 'limiting_evidence'):
                     entries = claim.get(field)
                     if not isinstance(entries, list):
@@ -342,17 +394,17 @@ def compile_claims(response, ledger, prepared, report_kind, *, schema_version=VE
                     check_time_prose(claim)
                 except ValueError as time_error:
                     details = '\n'.join(dict.fromkeys(details.splitlines() + str(time_error).splitlines()))
-            errors.append(f'第 {number} 条结论：{details}')
+            errors[number] = details
             continue
         identity = json.dumps([ledger['source_id'], report_kind, validated], ensure_ascii=False, sort_keys=True)
         cid = 'C_' + hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32]
         if cid in seen:
-            errors.append(f'第 {number} 条结论：结论重复。')
+            errors[number] = '结论重复。'
             continue
         seen.add(cid)
         claims.append({**validated, 'claim_id': cid})
     if errors:
-        raise ValueError('\n'.join(errors))
+        raise ClaimValidationError(errors)
     result = {'schema_version': schema_version, 'source_id': ledger['source_id'], 'report_kind': report_kind,
             'input_sha256': hashlib.sha256(prepared.prompt.encode('utf-8')).hexdigest(),
             'selected_evidence_ids': sorted(prepared.evidence_ids),
